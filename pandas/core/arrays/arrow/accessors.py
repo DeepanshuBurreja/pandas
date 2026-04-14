@@ -13,7 +13,10 @@ from typing import (
 
 from pandas.compat import HAS_PYARROW
 
-from pandas.core.dtypes.common import is_list_like
+from pandas.core.dtypes.common import (
+    ensure_str,
+    is_list_like,
+)
 
 if HAS_PYARROW:
     import pyarrow as pa
@@ -477,12 +480,21 @@ class StructAccessor(ArrowAccessor):
             name=name,
         )
 
-    def explode(self) -> DataFrame:
+    def explode(self, recursive: bool = False, separator: str = "_") -> DataFrame:
         """
         Extract all child fields of a struct as a DataFrame.
 
         Each child field of the struct becomes a column in the resulting
         DataFrame, with column names matching the struct field names.
+
+        Parameters
+        ----------
+        recursive : bool, default False
+            If ``True``, recursively flatten nested struct fields so that only
+            leaf fields are returned as columns.
+        separator : str, default "_"
+            Separator used when joining nested field names when
+            ``recursive=True``.
 
         Returns
         -------
@@ -512,10 +524,99 @@ class StructAccessor(ArrowAccessor):
         0        1  pandas
         1        2  pandas
         2        1   numpy
+
+        For nested struct fields, you can flatten recursively.
+
+        >>> nested_type = pa.struct(
+        ...     [
+        ...         ("version", pa.int64()),
+        ...         ("project", pa.string()),
+        ...         ("bar", pa.struct([("a", pa.int64()), ("b", pa.string())])),
+        ...     ]
+        ... )
+        >>> s = pd.Series(
+        ...     [
+        ...         {"version": 1, "project": "pandas", "bar": {"a": 1, "b": "x"}},
+        ...         {"version": 2, "project": "pandas", "bar": {"a": 2, "b": "y"}},
+        ...     ],
+        ...     dtype=pd.ArrowDtype(nested_type),
+        ... )
+        >>> s.struct.explode(recursive=True)
+           version project  bar_a bar_b
+        0        1  pandas      1     x
+        1        2  pandas      2     y
         """
-        from pandas import concat
+        from pandas import (
+            DataFrame,
+            concat,
+        )
+
+        if recursive and not isinstance(separator, str):
+            raise TypeError(
+                f"'separator' must be a string when recursive=True, got "
+                f"{type(separator).__name__}"
+            )
 
         pa_type = self._pa_array.type
-        return concat(
-            [self.field(i) for i in range(pa_type.num_fields)], axis="columns"
-        )
+        if pa_type.num_fields == 0:
+            return DataFrame(index=self._data.index)
+
+        if not recursive:
+            return concat(
+                [self.field(i) for i in range(pa_type.num_fields)], axis="columns"
+            )
+
+        from pandas import Series
+
+        def _get_fields_recursive(
+            pa_array: pa.ChunkedArray, prefix: str = ""
+        ) -> list[tuple[str, Series]]:
+            results: list[tuple[str, Series]] = []
+            pa_type = pa_array.type
+
+            for i in range(pa_type.num_fields):
+                field = pa_type.field(i)
+                field_name = ensure_str(field.name)
+                full_name = f"{prefix}{separator}{field_name}" if prefix else field_name
+
+                field_arr = pc.struct_field(pa_array, i)
+                if pa.types.is_struct(field_arr.type):
+                    results.extend(_get_fields_recursive(field_arr, prefix=full_name))
+                else:
+                    results.append(
+                        (
+                            full_name,
+                            Series(
+                                field_arr,
+                                dtype=ArrowDtype(field_arr.type),
+                                index=self._data.index,
+                                name=full_name,
+                            ),
+                        )
+                    )
+
+            return results
+
+        def _get_field_names_recursive(
+            pa_type: pa.StructType, prefix: str = ""
+        ) -> list[str]:
+            names: list[str] = []
+
+            for i in range(pa_type.num_fields):
+                field = pa_type.field(i)
+                field_name = ensure_str(field.name)
+                full_name = f"{prefix}{separator}{field_name}" if prefix else field_name
+
+                if pa.types.is_struct(field.type):
+                    names.extend(_get_field_names_recursive(field.type, prefix=full_name))
+                else:
+                    names.append(full_name)
+
+            return names
+
+        fields = _get_fields_recursive(self._pa_array)
+        if not fields:
+            all_field_names = _get_field_names_recursive(pa_type)
+            return DataFrame(index=self._data.index, columns=all_field_names)
+
+        return DataFrame({name: field for name, field in fields}, index=self._data.index)

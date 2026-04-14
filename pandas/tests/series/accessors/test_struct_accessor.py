@@ -131,6 +131,154 @@ def test_struct_accessor_explode():
     tm.assert_frame_equal(actual, expected)
 
 
+def test_struct_accessor_explode_recursive():
+    index = Index([-100, 42, 123])
+    ser = Series(
+        [
+            {"version": 1, "project": "pandas", "bar": {"a": [1, 2, 3], "b": 10}},
+            {"version": 2, "project": "pandas", "bar": {"a": [1, 2], "b": 20}},
+            {"version": 1, "project": "numpy", "bar": {"a": [1], "b": 30}},
+        ],
+        dtype=ArrowDtype(
+            pa.struct(
+                [
+                    ("version", pa.int64()),
+                    ("project", pa.string()),
+                    ("bar", pa.struct([("a", pa.list_(pa.int64())), ("b", pa.int64())])),
+                ]
+            )
+        ),
+        index=index,
+    )
+
+    actual = ser.struct.explode(recursive=True)
+    expected = DataFrame(
+        {
+            "version": Series([1, 2, 1], index=index, dtype=ArrowDtype(pa.int64())),
+            "project": Series(
+                ["pandas", "pandas", "numpy"], index=index, dtype=ArrowDtype(pa.string())
+            ),
+            "bar_a": Series(
+                [[1, 2, 3], [1, 2], [1]],
+                index=index,
+                dtype=ArrowDtype(pa.list_(pa.int64())),
+            ),
+            "bar_b": Series([10, 20, 30], index=index, dtype=ArrowDtype(pa.int64())),
+        },
+    )
+    tm.assert_frame_equal(actual, expected)
+
+
+def test_struct_accessor_explode_recursive_separator():
+    index = Index([-100, 42])
+    ser = Series(
+        [
+            {"bar": {"a": 1, "b": "x"}},
+            {"bar": {"a": 2, "b": "y"}},
+        ],
+        dtype=ArrowDtype(
+            pa.struct(
+                [("bar", pa.struct([("a", pa.int64()), ("b", pa.string())]))]
+            )
+        ),
+        index=index,
+    )
+
+    actual_default = ser.struct.explode(recursive=True)
+    expected_default = DataFrame(
+        {
+            "bar_a": Series([1, 2], index=index, dtype=ArrowDtype(pa.int64())),
+            "bar_b": Series(["x", "y"], index=index, dtype=ArrowDtype(pa.string())),
+        },
+    )
+    tm.assert_frame_equal(actual_default, expected_default)
+
+    actual_dot = ser.struct.explode(recursive=True, separator=".")
+    expected_dot = DataFrame(
+        {
+            "bar.a": Series([1, 2], index=index, dtype=ArrowDtype(pa.int64())),
+            "bar.b": Series(["x", "y"], index=index, dtype=ArrowDtype(pa.string())),
+        },
+    )
+    tm.assert_frame_equal(actual_dot, expected_dot)
+
+    actual_slash = ser.struct.explode(recursive=True, separator="/")
+    expected_slash = DataFrame(
+        {
+            "bar/a": Series([1, 2], index=index, dtype=ArrowDtype(pa.int64())),
+            "bar/b": Series(["x", "y"], index=index, dtype=ArrowDtype(pa.string())),
+        },
+    )
+    tm.assert_frame_equal(actual_slash, expected_slash)
+
+
+def test_struct_accessor_explode_recursive_separator_raises():
+    ser = Series([{"a": 1}], dtype=ArrowDtype(pa.struct([("a", pa.int64())])))
+
+    with pytest.raises(
+        TypeError, match="'separator' must be a string when recursive=True, got NoneType"
+    ):
+        ser.struct.explode(recursive=True, separator=None)
+
+
+def test_struct_accessor_explode_recursive_bytes_field_names():
+    arrow_type = pa.struct(
+        [
+            (b"bytes_field", pa.int64()),
+            ("nested", pa.struct([(b"bytes_nested", pa.string())])),
+        ]
+    )
+    index = Index([-100, 42])
+    nested_data = pa.StructArray.from_arrays(
+        [pa.array(["x", "y"])],
+        fields=[pa.field(b"bytes_nested", pa.string())],
+    )
+    data = pa.StructArray.from_arrays(
+        [pa.array([1, 2]), nested_data],
+        fields=[
+            pa.field(b"bytes_field", pa.int64()),
+            pa.field("nested", pa.struct([(b"bytes_nested", pa.string())])),
+        ],
+    )
+    ser = Series(data, dtype=ArrowDtype(arrow_type), index=index)
+
+    actual = ser.struct.explode(recursive=True)
+    expected = DataFrame(
+        {
+            "bytes_field": Series([1, 2], index=index, dtype=ArrowDtype(pa.int64())),
+            "nested_bytes_nested": Series(
+                ["x", "y"], index=index, dtype=ArrowDtype(pa.string())
+            ),
+        }
+    )
+    tm.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+def test_struct_accessor_explode_empty_struct(recursive):
+    arrow_type = pa.struct([])
+    ser = Series(pa.array([], type=arrow_type), dtype=ArrowDtype(arrow_type))
+
+    actual = ser.struct.explode(recursive=recursive)
+    expected = DataFrame(index=ser.index)
+    tm.assert_frame_equal(actual, expected)
+
+
+def test_struct_accessor_explode_recursive_empty_series_nested_struct():
+    arrow_type = pa.struct([("a", pa.int64()), ("b", pa.struct([("c", pa.string())]))])
+    ser = Series(pa.array([], type=arrow_type), dtype=ArrowDtype(arrow_type))
+
+    actual = ser.struct.explode(recursive=True)
+    expected = DataFrame(
+        {
+            "a": Series([], index=ser.index, dtype=ArrowDtype(pa.int64())),
+            "b_c": Series([], index=ser.index, dtype=ArrowDtype(pa.string())),
+        },
+        index=ser.index,
+    )
+    tm.assert_frame_equal(actual, expected)
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
